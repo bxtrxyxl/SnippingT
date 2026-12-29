@@ -1,0 +1,364 @@
+component CheckRow inherits Rectangle {
+    in property <bool> checked: false;
+    in property <string> label: "";
+    in property <string> desc: "";
+    in property <bool> enabled: true;
+    callback toggled();
+
+    height: 52px;
+    background: transparent;
+    opacity: root.enabled ? 1 : 0.55;
+
+    Rectangle {
+        x: 0;
+        y: 6px;
+        width: 22px;
+        height: 22px;
+        border-radius: 6px;
+        background: root.checked ? #0a84ff : #ffffff14;
+        border-width: 1px;
+        border-color: root.checked ? #4da3ff : #ffffff40;
+    }
+    if root.checked: Path {
+        x: 3px;
+        y: 9px;
+        width: 16px;
+        height: 16px;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: "M 2 8 L 6 12 L 14 4";
+        stroke: #ffffff;
+        stroke-width: 2.2px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: transparent;
+    }
+    Text {
+        x: 34px;
+        y: 2px;
+        height: 24px;
+        text: root.label;
+        color: #ffffff;
+        font-size: 15px;
+        vertical-alignment: center;
+    }
+    Text {
+        x: 34px;
+        y: 26px;
+        height: 20px;
+        text: root.desc;
+        color: #ffffff88;
+        font-size: 12px;
+        vertical-alignment: center;
+    }
+    TouchArea {
+        enabled: root.enabled;
+        clicked => { root.toggled(); }
+    }
+}
+
+component LinkButton inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> enabled: true;
+    callback clicked();
+
+    background: transparent;
+    opacity: root.enabled ? 1 : 0.45;
+    Text {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        text: root.label;
+        color: lnk-touch.has-hover && root.enabled ? #8cc8ff : #4da3ff;
+        font-size: 12px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    lnk-touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
+component DialogButton inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 38px;
+    border-radius: 9px;
+    background: root.danger
+        ? (touch.has-hover && root.enabled ? #e03e36 : #c9332b)
+        : (root.primary
+            ? (touch.has-hover && root.enabled ? #2b95ff : #0a84ff)
+            : (touch.has-hover && root.enabled ? #ffffff2e : #ffffff1a));
+    opacity: root.enabled ? 1 : 0.45;
+
+    Text {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        text: root.label;
+        color: #ffffff;
+        font-size: 14px;
+        font-weight: root.primary || root.danger ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component InstallerWindow inherits Window {
+    in-out property <bool> autostart: true;
+    in property <string> status: "Готово к установке";
+    in property <bool> busy: false;
+    in property <bool> already-installed: false;
+
+    in property <string> version: "";
+    // 0 = checking, 1 = up to date, 2 = update available, 3 = check failed
+    in property <int> update-state: 0;
+    in property <string> update-title: "Проверка обновлений на GitHub…";
+    in property <string> update-detail: "";
+    in property <string> latest-version: "";
+    in property <bool> has-update-asset: true;
+
+    callback install();
+    callback cancel();
+    callback uninstall();
+    callback install-update();
+    callback open-release();
+    callback recheck-updates();
+
+    title: "Установка Snipping.T";
+    background: #1c1c1e;
+    width: 520px;
+    height: 540px;
+
+    Text {
+        x: 28px;
+        y: 18px;
+        height: 34px;
+        text: "Snipping.T";
+        color: #ffffff;
+        font-size: 26px;
+        font-weight: 700;
+        vertical-alignment: center;
+    }
+    Text {
+        x: 360px;
+        y: 24px;
+        width: 132px;
+        height: 24px;
+        text: "v" + root.version;
+        color: #ffffff66;
+        font-size: 12.5px;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+    }
+    Text {
+        x: 28px;
+        y: 52px;
+        height: 20px;
+        text: root.already-installed ? "Уже установлено — можно обновить или полностью удалить" : "Программа для скриншотов с редактором и быстрой копией";
+        color: root.already-installed ? #4da3ff : #ffffff99;
+        font-size: 13px;
+        vertical-alignment: center;
+    }
+
+    // Update card (GitHub releases)
+    Rectangle {
+        x: 28px;
+        y: 82px;
+        width: 464px;
+        height: 88px;
+        border-radius: 10px;
+        background: #ffffff0d;
+        border-width: 1px;
+        border-color: root.update-state == 2 ? #0a84ff80 : (root.update-state == 1 ? #30d15840 : (root.update-state == 3 ? #ffd60a40 : #ffffff1a));
+
+        Text {
+            x: 14px;
+            y: 11px;
+            width: 256px;
+            height: 20px;
+            text: root.update-title;
+            color: root.update-state == 1 ? #30d158 : (root.update-state == 2 ? #4da3ff : (root.update-state == 3 ? #ffd60a : #ffffffcc));
+            font-size: 13.5px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+        Text {
+            x: 14px;
+            y: 34px;
+            width: 256px;
+            height: 44px;
+            text: root.update-detail;
+            color: #ffffff88;
+            font-size: 11.5px;
+            vertical-alignment: top;
+            wrap: word-wrap;
+        }
+
+        if root.update-state == 2: Rectangle {
+            x: 280px;
+            y: 10px;
+            width: 170px;
+            height: 30px;
+            border-radius: 8px;
+            background: upd-btn.has-hover && !root.busy ? #2b95ff : #0a84ff;
+            opacity: root.busy ? 0.45 : 1;
+            Text {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                text: root.has-update-asset ? "Обновить до " + root.latest-version : "Открыть на GitHub";
+                color: #ffffff;
+                font-size: 12.5px;
+                font-weight: 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            upd-btn := TouchArea {
+                enabled: !root.busy;
+                clicked => {
+                    if (root.has-update-asset) { root.install-update(); } else { root.open-release(); }
+                }
+            }
+        }
+        if root.update-state == 2: LinkButton {
+            x: 280px;
+            y: 48px;
+            width: 170px;
+            height: 26px;
+            label: "Страница релиза ↗";
+            enabled: !root.busy;
+            clicked => { root.open-release(); }
+        }
+        if root.update-state == 1 || root.update-state == 3: LinkButton {
+            x: 280px;
+            y: 30px;
+            width: 170px;
+            height: 26px;
+            label: "Проверить снова";
+            enabled: !root.busy;
+            clicked => { root.recheck-updates(); }
+        }
+    }
+
+    CheckRow {
+        x: 28px;
+        y: 178px;
+        width: 464px;
+        checked: root.autostart;
+        enabled: !root.busy;
+        label: "Запускать при входе в Windows (без запроса UAC)";
+        desc: "Задача планировщика с правами администратора: без UAC при старте";
+        toggled => { root.autostart = !root.autostart; }
+    }
+
+    Rectangle {
+        x: 28px;
+        y: 236px;
+        width: 464px;
+        height: 132px;
+        border-radius: 10px;
+        background: #ffffff0d;
+        border-width: 1px;
+        border-color: #ffffff1a;
+
+        Text {
+            x: 14px; y: 10px; height: 20px;
+            text: "Редактор скриншотов:      Win+Shift+S (меняется)";
+            color: #ffffffdd; font-size: 12.5px; vertical-alignment: center;
+        }
+        Text {
+            x: 14px; y: 34px; height: 20px;
+            text: "Быстрая копия в буфер:   PrintScreen (меняется)";
+            color: #ffffffdd; font-size: 12.5px; vertical-alignment: center;
+        }
+        Text {
+            x: 14px; y: 58px; height: 20px;
+            text: "Настройки:                    Win+Shift+O";
+            color: #ffffffdd; font-size: 12.5px; vertical-alignment: center;
+        }
+        Text {
+            x: 14px; y: 88px; height: 18px;
+            text: "Встроенный Snipping Tool Windows больше не удаляется.";
+            color: #ffffff88; font-size: 11.5px; vertical-alignment: center;
+        }
+        Text {
+            x: 14px; y: 108px; height: 18px;
+            text: "Запуск уже запущенной копии открывает настройки.";
+            color: #ffffff88; font-size: 11.5px; vertical-alignment: center;
+        }
+    }
+
+    Text {
+        x: 28px;
+        y: 376px;
+        width: 464px;
+        height: 50px;
+        text: "Полное удаление без следов: через «Установка и удаление программ» Windows или SnippingT-Uninstall.exe. Удаляет папку программы, реестр, задачу автозапуска, настройки и временные файлы, включая скачанные обновления, и восстанавливает системные права доступа.";
+        color: #ffffff88;
+        font-size: 11.5px;
+        wrap: word-wrap;
+    }
+
+    Text {
+        x: 28px;
+        y: 432px;
+        width: 464px;
+        height: 22px;
+        text: root.status;
+        color: root.busy ? #ffd60a : #ffffff99;
+        font-size: 12px;
+        vertical-alignment: center;
+    }
+
+    if root.already-installed: DialogButton {
+        x: 28px;
+        y: 470px;
+        width: 104px;
+        label: "Удалить";
+        danger: true;
+        enabled: !root.busy;
+        clicked => { root.uninstall(); }
+    }
+    Text {
+        x: 140px;
+        y: 470px;
+        width: 130px;
+        height: 38px;
+        text: "C:\\Program Files\\SnippingT";
+        color: #ffffff55;
+        font-size: 10.5px;
+        vertical-alignment: center;
+    }
+    DialogButton {
+        x: 280px;
+        y: 470px;
+        width: 92px;
+        label: "Отмена";
+        enabled: !root.busy;
+        clicked => { root.cancel(); }
+    }
+    DialogButton {
+        x: 380px;
+        y: 470px;
+        width: 112px;
+        label: root.busy ? "Подождите…" : (root.already-installed ? "Обновить" : "Установить");
+        primary: true;
+        enabled: !root.busy;
+        clicked => { root.install(); }
+    }
+}
