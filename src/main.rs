@@ -7,7 +7,9 @@ mod capture;
 mod clipboard;
 mod config;
 mod hotkey;
+mod http;
 mod shapes;
+mod update;
 
 use std::cell::RefCell;
 use std::io::Write;
@@ -205,6 +207,10 @@ struct AppState {
     popup: i32,
     settings_open: bool,
     settings_from_idle: bool,
+    update_info: Option<update::UpdateInfo>,
+    update_checking: bool,
+    update_busy: bool,
+    update_last_check: Option<Instant>,
     recording: i32,
     selected_image: Option<usize>,
     image_drag: Option<(usize, Point)>,
@@ -254,6 +260,10 @@ impl AppState {
             popup: 0,
             settings_open: false,
             settings_from_idle: false,
+            update_info: None,
+            update_checking: false,
+            update_busy: false,
+            update_last_check: None,
             recording: 0,
             selected_image: None,
             image_drag: None,
@@ -1839,6 +1849,7 @@ fn start_capture(ui: &AppWindow, state: &Rc<RefCell<AppState>>, mode: CaptureMod
     if mode == CaptureMode::Settings {
         open_settings(ui, state, true);
     }
+    request_update_check(state, false);
     hotkey::CAPTURE_STARTING.store(false, Ordering::SeqCst);
 }
 
@@ -1946,6 +1957,7 @@ fn open_settings(ui: &AppWindow, state: &Rc<RefCell<AppState>>, from_idle: bool)
     sync_settings(ui, &st);
     drop(st);
     ui.invoke_focus_overlay();
+    request_update_check(state, false);
 }
 
 fn close_settings(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
@@ -1969,6 +1981,206 @@ fn close_settings(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
     } else {
         ui.invoke_focus_overlay();
     }
+}
+
+// ---------------------------------------------------------------------------
+// In-app updates (GitHub Releases)
+// ---------------------------------------------------------------------------
+
+const UPDATE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn current_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+/// Background check for a newer release. Triggered when the capture overlay or settings
+/// open; throttled so repeated opens don't hammer GitHub. Errors are silent (logged only).
+fn request_update_check(state: &Rc<RefCell<AppState>>, force: bool) {
+    {
+        let mut st = state.borrow_mut();
+        if st.update_checking || st.update_busy {
+            return;
+        }
+        if !force {
+            if let Some(t) = st.update_last_check {
+                if t.elapsed() < UPDATE_CHECK_INTERVAL {
+                    return;
+                }
+            }
+        }
+        st.update_checking = true;
+        st.update_last_check = Some(Instant::now());
+    }
+    std::thread::spawn(move || {
+        let res = update::check_for_update(current_version());
+        let _ = slint::invoke_from_event_loop(move || {
+            MAIN_CTX.with(|ctx| {
+                let borrowed = ctx.borrow();
+                let Some((ui_weak, state)) = borrowed.as_ref() else { return };
+                let Some(ui) = ui_weak.upgrade() else { return };
+                let mut st = state.borrow_mut();
+                st.update_checking = false;
+                match res {
+                    Ok(info) => {
+                        if info.update_available {
+                            let version = info.latest_version.clone();
+                            st.update_info = Some(info);
+                            drop(st);
+                            ui.set_update_available(true);
+                            ui.set_update_version(format!("v{version}").into());
+                        } else {
+                            st.update_info = None;
+                            drop(st);
+                            ui.set_update_available(false);
+                            ui.set_update_error("".into());
+                        }
+                    }
+                    Err(e) => log(&format!("update check failed: {e}")),
+                }
+            });
+        });
+    });
+}
+
+/// Whether the scheduled-task autostart created by the installer exists.
+fn has_scheduled_task() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("schtasks.exe")
+        .args(["/Query", "/TN", "SnippingT"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(true)
+}
+
+/// Launch the downloaded setup silently; it kills this process, replaces the files and
+/// starts the new version. Returns only if the installer could not be started.
+fn launch_update_installer(setup_path: &std::path::Path) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    // Keep the user's autostart choice: updating a manual install must not silently add a task.
+    let args = if has_scheduled_task() { "/S" } else { "/S --no-autostart" };
+
+    // Already elevated (normal for the scheduled-task autostart): spawn directly, no extra UAC.
+    match std::process::Command::new(setup_path)
+        .args(args.split(' '))
+        .spawn()
+    {
+        Ok(_) => return Ok(()),
+        Err(e) if e.raw_os_error() == Some(740) => {} // needs elevation -> ShellExecute "runas"
+        Err(e) => return Err(format!("не удалось запустить установщик: {e}")),
+    }
+
+    let wide = |s: &OsStr| -> Vec<u16> { s.encode_wide().chain(std::iter::once(0)).collect() };
+    let verb = wide(OsStr::new("runas"));
+    let file = wide(setup_path.as_os_str());
+    let params = wide(OsStr::new(args));
+    let rc = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            PCWSTR(params.as_ptr()),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = rc.0 as isize;
+    if code > 32 {
+        Ok(())
+    } else if code == 1223 || code == 5 {
+        Err("запрос прав администратора отменён".into())
+    } else {
+        Err(format!("установщик не запустился (код {code})"))
+    }
+}
+
+/// Download + verify the update, then run the installer and exit. Runs on the UI thread;
+/// the download itself happens on a worker thread with progress reported to the UI.
+fn start_update_install(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
+    let info = {
+        let mut st = state.borrow_mut();
+        if st.update_busy {
+            return;
+        }
+        match st.update_info.clone() {
+            Some(info) if info.update_available => {
+                st.update_busy = true;
+                info
+            }
+            _ => {
+                drop(st);
+                request_update_check(state, true);
+                return;
+            }
+        }
+    };
+    ui.set_update_busy(true);
+    ui.set_update_error("".into());
+    ui.set_update_progress("Загрузка обновления…".into());
+
+    let ui_weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let ui_progress = ui_weak.clone();
+        let mut last_key = u64::MAX;
+        let mut progress = move |done: u64, total: Option<u64>| {
+            let text = match total {
+                Some(t) if t > 0 => {
+                    let pct = (done.saturating_mul(100) / t).min(100);
+                    if pct == last_key {
+                        return;
+                    }
+                    last_key = pct;
+                    format!("Загрузка… {pct}%")
+                }
+                _ => {
+                    let step = done / (512 * 1024);
+                    if step == last_key {
+                        return;
+                    }
+                    last_key = step;
+                    format!("Загрузка… {:.1} МБ", done as f64 / (1024.0 * 1024.0))
+                }
+            };
+            let w = ui_progress.clone();
+            let _ = w.upgrade_in_event_loop(move |ui| ui.set_update_progress(text.into()));
+        };
+        let outcome = match update::download_and_verify_update(&info, &mut progress) {
+            Ok(downloaded) => {
+                let _ = ui_weak
+                    .upgrade_in_event_loop(|ui| ui.set_update_progress("Установка…".into()));
+                launch_update_installer(&downloaded.path)
+            }
+            Err(e) => Err(e),
+        };
+        let _ = slint::invoke_from_event_loop(move || {
+            MAIN_CTX.with(|ctx| {
+                let borrowed = ctx.borrow();
+                let Some((ui_weak, state)) = borrowed.as_ref() else { return };
+                match outcome {
+                    Ok(()) => {
+                        log("update installer started, exiting app");
+                        std::process::exit(0);
+                    }
+                    Err(e) => {
+                        log(&format!("update install failed: {e}"));
+                        state.borrow_mut().update_busy = false;
+                        if let Some(ui) = ui_weak.upgrade() {
+                            ui.set_update_busy(false);
+                            ui.set_update_progress("".into());
+                            ui.set_update_error(format!("Не удалось обновиться: {e}").into());
+                        }
+                    }
+                }
+            });
+        });
+    });
 }
 
 #[derive(Debug, PartialEq)]
@@ -2616,6 +2828,10 @@ fn main() -> Result<(), slint::PlatformError> {
         log(&format!("software renderer unavailable: {e}"));
     }
 
+    // Remove setup files downloaded by a previous update (the running installer, if any,
+    // keeps its own file locked and is skipped).
+    update::cleanup_update_temp();
+
     let cfg = Config::load();
     let ui = AppWindow::new()?;
     let state = Rc::new(RefCell::new(AppState::new(cfg)));
@@ -3180,6 +3396,15 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_settings_reset(move || {
             if let Some(ui) = ui_weak.upgrade() {
                 settings_reset(&ui, &state);
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_update_install(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                start_update_install(&ui, &state);
             }
         });
     }

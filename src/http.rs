@@ -203,8 +203,10 @@ struct Opened {
 fn open_get(url: &str, headers: &[(&str, &str)]) -> Result<Opened, String> {
     let parts = parse_url(url)?;
     unsafe {
-        let agent: Vec<u16> = format!("SnippingT-Setup/{}", env!("CARGO_PKG_VERSION"))
+        // WinHTTP expects NUL-terminated UTF-16 strings.
+        let agent: Vec<u16> = format!("SnippingT/{}", env!("CARGO_PKG_VERSION"))
             .encode_utf16()
+            .chain(std::iter::once(0))
             .collect();
         let mut sess = WinHttpOpen(
             PCWSTR(agent.as_ptr()),
@@ -240,13 +242,21 @@ fn open_get(url: &str, headers: &[(&str, &str)]) -> Result<Opened, String> {
             Some(&policy.to_ne_bytes()),
         );
 
-        let host_w: Vec<u16> = parts.host.encode_utf16().collect();
+        let host_w: Vec<u16> = parts
+            .host
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         conn.connect = WinHttpConnect(conn.session, PCWSTR(host_w.as_ptr()), parts.port, 0);
         if conn.connect.is_null() {
             return Err("не удалось подключиться к серверу".into());
         }
-        let verb: Vec<u16> = "GET".encode_utf16().collect();
-        let path_w: Vec<u16> = parts.path.encode_utf16().collect();
+        let verb: Vec<u16> = "GET".encode_utf16().chain(std::iter::once(0)).collect();
+        let path_w: Vec<u16> = parts
+            .path
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         let flags = if parts.https {
             WINHTTP_FLAG_SECURE
         } else {
@@ -265,7 +275,7 @@ fn open_get(url: &str, headers: &[(&str, &str)]) -> Result<Opened, String> {
             return Err("не удалось создать HTTP-запрос".into());
         }
 
-        let mut hdr = format!("User-Agent: SnippingT-Setup/{}\r\n", env!("CARGO_PKG_VERSION"));
+        let mut hdr = format!("User-Agent: SnippingT/{}\r\n", env!("CARGO_PKG_VERSION"));
         for (k, v) in headers {
             hdr.push_str(k);
             hdr.push_str(": ");

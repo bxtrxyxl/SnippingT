@@ -54,6 +54,7 @@ component ToolButton inherits Rectangle {
     in property <string> label: "";
     in property <bool> filled: false;
     in property <bool> active: false;
+    in property <bool> badge: false;
     in property <bool> enabled: true;
     in property <string> tooltip: "";
     in property <bool> show-tooltip: false;
@@ -104,6 +105,17 @@ component ToolButton inherits Rectangle {
         commands: root.icon;
         stroke: root.filled ? transparent : #ffffff;
         fill: root.filled ? #ffffff : transparent;
+    }
+
+    if root.badge: Rectangle {
+        x: parent.width - 19 * root.u;
+        y: 8 * root.u;
+        width: 12 * root.u;
+        height: 12 * root.u;
+        border-radius: 6 * root.u;
+        background: #ff3b30;
+        border-width: 2 * root.u;
+        border-color: #1c1c1e;
     }
 
     if root.show-tooltip && touch.has-hover && root.tooltip != "": Rectangle {
@@ -482,6 +494,13 @@ export component AppWindow inherits Window {
     in-out property <float> ui-scale-percent: 150;
     in property <string> ui-scale-label: "150%";
 
+    // In-app updates (GitHub Releases)
+    in property <bool> update-available: false;
+    in property <string> update-version: "";
+    in property <bool> update-busy: false;
+    in property <string> update-progress: "";
+    in property <string> update-error: "";
+
     callback pointer-event(kind: int, x: float, y: float, button: int);
     callback toolbar-drag(kind: int, x: float, y: float);
     callback tool-changed(tool: int);
@@ -520,6 +539,7 @@ export component AppWindow inherits Window {
     callback settings-toggle-always(v: bool);
     callback settings-toggle-fixed(v: bool);
     callback settings-reset();
+    callback update-install();
     callback ui-scale-changed(v: float);
     callback ui-scale-committed();
     callback hotkey-key(text: string, ctrl: bool, alt: bool, shift: bool, meta: bool) -> bool;
@@ -1229,6 +1249,7 @@ export component AppWindow inherits Window {
                 has-image: true;
                 icon-image: root.icon-settings;
                 active: root.settings-open;
+                badge: root.update-available;
                 tooltip: "Настройки";
                 show-tooltip: root.popup == 0 && !root.settings-open;
                 tooltip-above: root.tooltip-above;
@@ -1796,7 +1817,32 @@ export component AppWindow inherits Window {
                 Text { x: 0; y: 0; width: parent.width; height: parent.height; text: "Сбросить настройки"; color: #ff8a80; font-size: 13 * root.su; horizontal-alignment: center; vertical-alignment: center; }
                 reset-touch := TouchArea { clicked => { root.settings-reset(); } }
             }
-            Text { x: 200 * root.su; y: 586 * root.su; width: 316 * root.su; height: 34 * root.su; text: "Esc — закрыть без копирования  ·  Ctrl+C — копировать"; color: #ffffff77; font-size: 11 * root.su; horizontal-alignment: center; vertical-alignment: center; }
+            if root.update-available: Rectangle {
+                x: 200 * root.su; y: 586 * root.su; width: 316 * root.su; height: 34 * root.su; border-radius: 8 * root.su;
+                background: root.update-busy ? #ffffff14 : (upd-touch.has-hover ? #0a84ff : #007aff);
+                opacity: root.update-busy ? 0.75 : 1;
+                Text {
+                    x: 6 * root.su; y: 0; width: parent.width - 12 * root.su; height: parent.height;
+                    text: root.update-busy
+                        ? (root.update-progress != "" ? root.update-progress : "Обновление…")
+                        : (root.update-error != "" ? "Повторить обновление" : "Обновить до " + root.update-version + " и перезапустить");
+                    color: #ffffff; font-size: 13 * root.su; font-weight: 600;
+                    horizontal-alignment: center; vertical-alignment: center;
+                    overflow: elide;
+                }
+                upd-touch := TouchArea { enabled: !root.update-busy; clicked => { root.update-install(); } }
+            }
+            if !root.update-available: Text {
+                x: 200 * root.su; y: 586 * root.su; width: 316 * root.su; height: 34 * root.su;
+                text: "Esc — закрыть без копирования  ·  Ctrl+C — копировать";
+                color: #ffffff77; font-size: 11 * root.su; horizontal-alignment: center; vertical-alignment: center;
+            }
+            if root.update-error != "" && !root.update-busy: Text {
+                x: 22 * root.su; y: 628 * root.su; width: 596 * root.su; height: 30 * root.su;
+                text: root.update-error; color: #ff8a80; font-size: 10.5 * root.su;
+                horizontal-alignment: center; vertical-alignment: center;
+                overflow: elide;
+            }
             Rectangle {
                 x: 526 * root.su; y: 586 * root.su; width: 92 * root.su; height: 34 * root.su; border-radius: 8 * root.su;
                 background: done2-touch.has-hover ? #0a84ff : #007aff;

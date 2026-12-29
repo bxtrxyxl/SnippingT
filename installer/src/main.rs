@@ -3,14 +3,11 @@
 slint::include_modules!();
 
 mod common;
-mod http;
-mod update;
 
 use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
 
 use common::{
     confirm, create_start_menu_shortcut, current_user, delete_run_keys, delete_scheduled_tasks,
@@ -23,9 +20,7 @@ const UNINSTALL_EXE: &[u8] = include_bytes!("../app/SnippingT-Uninstall.exe");
 const ICON_PNG: &[u8] = include_bytes!("../../ui/icon.png");
 
 const SETUP_W: f32 = 520.0;
-const SETUP_H: f32 = 540.0;
-
-type SharedUpdate = Arc<Mutex<Option<update::UpdateInfo>>>;
+const SETUP_H: f32 = 480.0;
 
 fn write_file_retry(path: &Path, bytes: &[u8]) -> Result<(), String> {
     match fs::write(path, bytes) {
@@ -172,50 +167,12 @@ fn center_setup_window(ui: &InstallerWindow) {
     }
 }
 
-/// Check GitHub Releases in a background thread and reflect the result in the setup UI.
-fn spawn_update_check(ui_weak: slint::Weak<InstallerWindow>, latest: SharedUpdate) {
-    std::thread::spawn(move || {
-        let current = env!("CARGO_PKG_VERSION").to_string();
-        let repo = update::github_repo();
-        let result = update::check_for_update(&current);
-        let _ = slint::invoke_from_event_loop(move || {
-            let Some(ui) = ui_weak.upgrade() else { return };
-            match result {
-                Ok(info) => {
-                    if info.update_available {
-                        ui.set_latest_version(info.latest_version.clone().into());
-                        ui.set_has_update_asset(info.setup_asset.is_some());
-                        ui.set_update_state(2);
-                        ui.set_update_title(format!("Доступна новая версия {}", info.latest_version).into());
-                        ui.set_update_detail(format!("У вас {} · GitHub: {}", current, repo).into());
-                        *latest.lock().unwrap() = Some(info);
-                    } else {
-                        *latest.lock().unwrap() = None;
-                        ui.set_update_state(1);
-                        ui.set_update_title(format!("Установлена последняя версия ({current})").into());
-                        ui.set_update_detail(format!("Проверено на GitHub · {repo}").into());
-                    }
-                }
-                Err(_) => {
-                    *latest.lock().unwrap() = None;
-                    ui.set_update_state(3);
-                    ui.set_update_title("Не удалось проверить обновления".into());
-                    ui.set_update_detail(
-                        "GitHub недоступен — установка с этого ПК работает и без сети.".into(),
-                    );
-                }
-            }
-        });
-    });
-}
-
 fn main() -> Result<(), slint::PlatformError> {
     let args: Vec<String> = std::env::args().map(|a| a.to_ascii_lowercase()).collect();
     let has = |names: &[&str]| args.iter().any(|a| names.iter().any(|n| a == n));
 
     let uninstall_flag = has(&["/uninstall", "--uninstall"]);
     let silent = has(&["/s", "--silent", "-s", "/q", "--quiet"]);
-    let no_update = has(&["--no-update", "/no-update", "-noupdate", "--offline"]);
     let no_autostart = has(&["--no-autostart", "/no-autostart"]);
 
     if uninstall_flag {
@@ -229,48 +186,6 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     if silent {
-        // Silent install also self-updates from GitHub when a newer release is published.
-        // If checking/downloading fails (offline PC), the embedded version is installed instead.
-        if !no_update {
-            if let Ok(info) = update::check_for_update(env!("CARGO_PKG_VERSION")) {
-                if info.update_available && info.setup_asset.is_some() {
-                    if let Ok(dl) = update::download_and_verify_update(&info, &mut |_, _| {}) {
-                        let mut cmd = Command::new(&dl.path);
-                        cmd.arg("/S").arg("--no-update");
-                        if no_autostart {
-                            cmd.arg("--no-autostart");
-                        }
-                        let res = cmd.status();
-                        let _ = fs::remove_file(&dl.path);
-                        let _ = fs::remove_dir(update::update_temp_dir());
-                        match res {
-                            Ok(st) if st.success() => std::process::exit(0),
-                            Ok(st) => {
-                                let code = st.code().unwrap_or(1);
-                                msg(
-                                    &format!(
-                                        "Установщик обновления {} завершился с кодом {code}. Повторите установку или проверьте подключение к интернету.",
-                                        info.latest_version
-                                    ),
-                                    true,
-                                );
-                                std::process::exit(code.max(1));
-                            }
-                            Err(e) => {
-                                msg(
-                                    &format!(
-                                        "Не удалось запустить установщик обновления {}: {e}",
-                                        info.latest_version
-                                    ),
-                                    true,
-                                );
-                                std::process::exit(1);
-                            }
-                        }
-                    }
-                }
-            }
-        }
         if let Err(e) = install(!no_autostart) {
             msg(&format!("Ошибка установки:\n{e}"), true);
             std::process::exit(1);
@@ -280,11 +195,8 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let _ = slint::BackendSelector::new().renderer_name("software".into()).select();
     let ui = InstallerWindow::new()?;
-    let latest: SharedUpdate = Arc::new(Mutex::new(None));
     ui.set_version(env!("CARGO_PKG_VERSION").into());
     ui.set_already_installed(common::is_installed());
-    ui.set_update_title("Проверка обновлений на GitHub…".into());
-    ui.set_update_detail(format!("Репозиторий: {}", update::github_repo()).into());
 
     {
         let ui_weak = ui.as_weak();
@@ -293,37 +205,6 @@ fn main() -> Result<(), slint::PlatformError> {
                 let _ = ui.hide();
             }
             let _ = slint::quit_event_loop();
-        });
-    }
-    {
-        let ui_weak = ui.as_weak();
-        let latest = latest.clone();
-        ui.on_recheck_updates(move || {
-            let Some(ui) = ui_weak.upgrade() else { return };
-            if ui.get_busy() {
-                return;
-            }
-            *latest.lock().unwrap() = None;
-            ui.set_update_state(0);
-            ui.set_latest_version("".into());
-            ui.set_update_title("Проверка обновлений на GitHub…".into());
-            ui.set_update_detail(format!("Репозиторий: {}", update::github_repo()).into());
-            spawn_update_check(ui.as_weak(), latest.clone());
-        });
-    }
-    {
-        let latest = latest.clone();
-        ui.on_open_release(move || {
-            let url = latest
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|i| i.html_url.clone())
-                .filter(|u| !u.is_empty())
-                .unwrap_or_else(|| {
-                    format!("https://github.com/{}/releases/latest", update::github_repo())
-                });
-            update::open_url(&url);
         });
     }
     {
@@ -390,103 +271,7 @@ fn main() -> Result<(), slint::PlatformError> {
             });
         });
     }
-    {
-        let ui_weak = ui.as_weak();
-        let latest = latest.clone();
-        ui.on_install_update(move || {
-            let Some(ui) = ui_weak.upgrade() else { return };
-            if ui.get_busy() {
-                return;
-            }
-            let info = latest.lock().unwrap().clone();
-            let Some(info) = info else { return };
-            if info.setup_asset.is_none() {
-                update::open_url(&info.html_url);
-                return;
-            }
-            let autostart = ui.get_autostart();
-            ui.set_busy(true);
-            ui.set_status(format!("Скачивание обновления {}…", info.latest_version).into());
-            let ui_weak2 = ui.as_weak();
-            std::thread::spawn(move || {
-                let ver = info.latest_version.clone();
-                let ui_progress = ui_weak2.clone();
-                let mut last_pct = u32::MAX;
-                let mut progress = |done: u64, total: Option<u64>| {
-                    if let Some(total) = total.filter(|t| *t > 0) {
-                        let pct = ((done.saturating_mul(100) / total).min(100)) as u32;
-                        if pct != last_pct {
-                            last_pct = pct;
-                            let text = format!("Скачивание обновления {ver}… {pct}%");
-                            let ui_progress = ui_progress.clone();
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(ui) = ui_progress.upgrade() {
-                                    ui.set_status(text.into());
-                                }
-                            });
-                        }
-                    }
-                };
-                let outcome = match update::download_and_verify_update(&info, &mut progress) {
-                    Ok(dl) => {
-                        let text = format!("Запуск установщика {ver}…");
-                        let ui_start = ui_weak2.clone();
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(ui) = ui_start.upgrade() {
-                                ui.set_status(text.into());
-                            }
-                        });
-                        let mut cmd = Command::new(&dl.path);
-                        cmd.arg("/S").arg("--no-update");
-                        if !autostart {
-                            cmd.arg("--no-autostart");
-                        }
-                        let res = cmd
-                            .status()
-                            .map_err(|e| format!("Не удалось запустить установщик обновления: {e}"));
-                        let _ = fs::remove_file(&dl.path);
-                        let _ = fs::remove_dir(update::update_temp_dir());
-                        res
-                    }
-                    Err(e) => Err(e),
-                };
-                let ui_done = ui_weak2.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(ui) = ui_done.upgrade() else { return };
-                    ui.set_busy(false);
-                    match outcome {
-                        Ok(st) if st.success() => {
-                            ui.set_status(format!("Snipping.T обновлён до версии {ver}.").into());
-                            let _ = ui.hide();
-                            msg(&format!("Snipping.T обновлён до версии {ver} и запущен."), false);
-                            let _ = slint::quit_event_loop();
-                        }
-                        Ok(st) => {
-                            let code = st.code().unwrap_or(-1);
-                            ui.set_status(format!("Установщик обновления завершился с кодом {code}.").into());
-                            msg(
-                                &format!(
-                                    "Не удалось установить обновление {ver} (код {code}).\nПопробуйте ещё раз или откройте страницу релиза на GitHub."
-                                ),
-                                true,
-                            );
-                        }
-                        Err(e) => {
-                            ui.set_status("Не удалось скачать обновление".into());
-                            msg(
-                                &format!(
-                                    "Не удалось скачать или запустить обновление {ver}:\n{e}\n\nПроверьте подключение к интернету и попробуйте ещё раз."
-                                ),
-                                true,
-                            );
-                        }
-                    }
-                });
-            });
-        });
-    }
 
-    spawn_update_check(ui.as_weak(), latest.clone());
     ui.show()?;
     center_setup_window(&ui);
     slint::run_event_loop()

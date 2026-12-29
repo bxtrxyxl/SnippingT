@@ -38,9 +38,6 @@ try {
         Write-Host '==> Running installer/uninstaller unit tests...' -ForegroundColor Cyan
         & cargo test --bin SnippingT-Uninstall @offlineArgs
         if ($LASTEXITCODE -ne 0) { throw 'Uninstaller tests failed' }
-        Write-Host '==> Running setup/live-update (offline) unit tests...' -ForegroundColor Cyan
-        & cargo test --bin SnippingT-Setup @offlineArgs
-        if ($LASTEXITCODE -ne 0) { throw 'Setup unit tests failed' }
     }
 
     Write-Host '==> Building SnippingT-Uninstall.exe (release)...' -ForegroundColor Cyan

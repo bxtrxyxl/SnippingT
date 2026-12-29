@@ -1,4 +1,4 @@
-//! GitHub release discovery for the installer (works from any PC, no tokens needed).
+//! GitHub release discovery for in-app updates (works from any PC, no tokens needed).
 #![allow(dead_code)]
 
 use std::cmp::Ordering;
@@ -324,6 +324,21 @@ pub fn check_for_update(current_version: &str) -> Result<UpdateInfo, String> {
 
 pub fn update_temp_dir() -> PathBuf {
     std::env::temp_dir().join(UPDATE_TEMP_SUBDIR)
+}
+
+/// Best-effort removal of previously downloaded setup files (e.g. left over from an update
+/// that has already been installed). Files still locked by a running installer are skipped.
+pub fn cleanup_update_temp() {
+    let dir = update_temp_dir();
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+    let _ = fs::remove_dir(&dir);
 }
 
 /// Download the newest release's setup into `%TEMP%\SnippingT-Update` and verify SHA-256
