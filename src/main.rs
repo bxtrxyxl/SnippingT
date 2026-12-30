@@ -2033,6 +2033,8 @@ fn request_update_check(state: &Rc<RefCell<AppState>>, force: bool) {
                             drop(st);
                             ui.set_update_available(false);
                             ui.set_update_error("".into());
+                            ui.set_update_progress("".into());
+                            ui.set_update_progress_percent(-1.0);
                         }
                     }
                     Err(e) => log(&format!("update check failed: {e}")),
@@ -2123,21 +2125,22 @@ fn start_update_install(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
     };
     ui.set_update_busy(true);
     ui.set_update_error("".into());
-    ui.set_update_progress("Загрузка обновления…".into());
+    ui.set_update_progress("Подключение…".into());
+    ui.set_update_progress_percent(-1.0);
 
     let ui_weak = ui.as_weak();
     std::thread::spawn(move || {
         let ui_progress = ui_weak.clone();
         let mut last_key = u64::MAX;
         let mut progress = move |done: u64, total: Option<u64>| {
-            let text = match total {
+            let (text, pct_f): (String, f32) = match total {
                 Some(t) if t > 0 => {
                     let pct = (done.saturating_mul(100) / t).min(100);
                     if pct == last_key {
                         return;
                     }
                     last_key = pct;
-                    format!("Загрузка… {pct}%")
+                    (format!("Загрузка… {pct}%"), pct as f32)
                 }
                 _ => {
                     let step = done / (512 * 1024);
@@ -2145,16 +2148,24 @@ fn start_update_install(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
                         return;
                     }
                     last_key = step;
-                    format!("Загрузка… {:.1} МБ", done as f64 / (1024.0 * 1024.0))
+                    (
+                        format!("Загрузка… {:.1} МБ", done as f64 / (1024.0 * 1024.0)),
+                        -1.0,
+                    )
                 }
             };
             let w = ui_progress.clone();
-            let _ = w.upgrade_in_event_loop(move |ui| ui.set_update_progress(text.into()));
+            let _ = w.upgrade_in_event_loop(move |ui| {
+                ui.set_update_progress(text.into());
+                ui.set_update_progress_percent(pct_f);
+            });
         };
         let outcome = match update::download_and_verify_update(&info, &mut progress) {
             Ok(downloaded) => {
-                let _ = ui_weak
-                    .upgrade_in_event_loop(|ui| ui.set_update_progress("Установка…".into()));
+                let _ = ui_weak.upgrade_in_event_loop(|ui| {
+                    ui.set_update_progress_percent(100.0);
+                    ui.set_update_progress("Установка…".into());
+                });
                 launch_update_installer(&downloaded.path)
             }
             Err(e) => Err(e),
@@ -2174,6 +2185,7 @@ fn start_update_install(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
                         if let Some(ui) = ui_weak.upgrade() {
                             ui.set_update_busy(false);
                             ui.set_update_progress("".into());
+                            ui.set_update_progress_percent(-1.0);
                             ui.set_update_error(format!("Не удалось обновиться: {e}").into());
                         }
                     }

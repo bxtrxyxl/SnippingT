@@ -5,7 +5,9 @@ use std::ffi::c_void;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::ptr;
+use std::time::Duration;
 
 use windows::core::PCWSTR;
 use windows::Win32::Networking::WinHttp::{
@@ -200,8 +202,27 @@ struct Opened {
     content_length: Option<u64>,
 }
 
-fn open_get(url: &str, headers: &[(&str, &str)]) -> Result<Opened, String> {
-    let parts = parse_url(url)?;
+/// Network error with a flag telling whether a retry may help (timeouts, dropped connections).
+struct NetErr {
+    msg: String,
+    transient: bool,
+}
+
+impl NetErr {
+    fn transient(msg: impl Into<String>) -> Self {
+        Self { msg: msg.into(), transient: true }
+    }
+    fn fatal(msg: impl Into<String>) -> Self {
+        Self { msg: msg.into(), transient: false }
+    }
+}
+
+fn win_err(e: &windows::core::Error) -> String {
+    format!("{e} [0x{:08X}]", e.code().0 as u32)
+}
+
+fn open_get(url: &str, headers: &[(&str, &str)]) -> Result<Opened, NetErr> {
+    let parts = parse_url(url).map_err(NetErr::fatal)?;
     unsafe {
         // WinHTTP expects NUL-terminated UTF-16 strings.
         let agent: Vec<u16> = format!("SnippingT/{}", env!("CARGO_PKG_VERSION"))
@@ -225,10 +246,11 @@ fn open_get(url: &str, headers: &[(&str, &str)]) -> Result<Opened, String> {
             );
         }
         if sess.is_null() {
-            return Err("не удалось инициализировать сеть (WinHTTP)".into());
+            return Err(NetErr::fatal("не удалось инициализировать сеть (WinHTTP)"));
         }
         let mut conn = Conn { session: sess, connect: ptr::null_mut(), request: ptr::null_mut() };
-        let _ = WinHttpSetTimeouts(conn.session, 6000, 10000, 15000, 20000);
+        // Generous timeouts: slow VPN/proxy links to GitHub are common.
+        let _ = WinHttpSetTimeouts(conn.session, 10000, 15000, 20000, 30000);
         let tls: u32 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
         let _ = WinHttpSetOption(
             Some(conn.session as *const c_void),
@@ -249,7 +271,7 @@ fn open_get(url: &str, headers: &[(&str, &str)]) -> Result<Opened, String> {
             .collect();
         conn.connect = WinHttpConnect(conn.session, PCWSTR(host_w.as_ptr()), parts.port, 0);
         if conn.connect.is_null() {
-            return Err("не удалось подключиться к серверу".into());
+            return Err(NetErr::transient(format!("не удалось подключиться к серверу {}", parts.host)));
         }
         let verb: Vec<u16> = "GET".encode_utf16().chain(std::iter::once(0)).collect();
         let path_w: Vec<u16> = parts
@@ -272,7 +294,7 @@ fn open_get(url: &str, headers: &[(&str, &str)]) -> Result<Opened, String> {
             flags,
         );
         if conn.request.is_null() {
-            return Err("не удалось создать HTTP-запрос".into());
+            return Err(NetErr::fatal("не удалось создать HTTP-запрос"));
         }
 
         let mut hdr = format!("User-Agent: SnippingT/{}\r\n", env!("CARGO_PKG_VERSION"));
@@ -283,10 +305,12 @@ fn open_get(url: &str, headers: &[(&str, &str)]) -> Result<Opened, String> {
             hdr.push_str("\r\n");
         }
         let hdr_w: Vec<u16> = hdr.encode_utf16().collect();
-        WinHttpSendRequest(conn.request, Some(&hdr_w), None, 0, 0, 0)
-            .map_err(|_| "нет соединения с сервером".to_string())?;
-        WinHttpReceiveResponse(conn.request, ptr::null_mut())
-            .map_err(|_| "сервер не ответил (таймаут или нет сети)".to_string())?;
+        WinHttpSendRequest(conn.request, Some(&hdr_w), None, 0, 0, 0).map_err(|e| {
+            NetErr::transient(format!("нет соединения с сервером {} ({})", parts.host, win_err(&e)))
+        })?;
+        WinHttpReceiveResponse(conn.request, ptr::null_mut()).map_err(|e| {
+            NetErr::transient(format!("сервер {} не ответил ({})", parts.host, win_err(&e)))
+        })?;
 
         let status = query_status(conn.request);
         let location = if matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -299,19 +323,19 @@ fn open_get(url: &str, headers: &[(&str, &str)]) -> Result<Opened, String> {
     }
 }
 
-unsafe fn read_all(req: *mut c_void, max_bytes: usize) -> Result<Vec<u8>, String> {
+unsafe fn read_all(req: *mut c_void, max_bytes: usize) -> Result<Vec<u8>, NetErr> {
     let mut out = Vec::new();
     let mut buf = [0u8; 16 * 1024];
     loop {
         let mut read = 0u32;
         WinHttpReadData(req, buf.as_mut_ptr() as *mut c_void, buf.len() as u32, &mut read)
-            .map_err(|_| "обрыв соединения при чтении ответа".to_string())?;
+            .map_err(|_| NetErr::transient("обрыв соединения при чтении ответа"))?;
         if read == 0 {
             break;
         }
         out.extend_from_slice(&buf[..read as usize]);
         if out.len() > max_bytes {
-            return Err("ответ сервера слишком большой".into());
+            return Err(NetErr::fatal("ответ сервера слишком большой"));
         }
     }
     Ok(out)
@@ -326,12 +350,35 @@ pub struct HttpResult {
 }
 
 /// GET a small resource. Redirects are followed manually (secure https only when `follow`).
+/// Transient failures (timeouts, dropped connections, 5xx) are retried once.
 pub fn http_get(
     url: &str,
     headers: &[(&str, &str)],
     max_bytes: usize,
     follow: bool,
 ) -> Result<HttpResult, String> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match http_get_once(url, headers, max_bytes, follow) {
+            Ok(r) if r.status >= 500 && attempt < 2 => {
+                std::thread::sleep(Duration::from_millis(600));
+            }
+            Ok(r) => return Ok(r),
+            Err(e) if e.transient && attempt < 2 => {
+                std::thread::sleep(Duration::from_millis(600));
+            }
+            Err(e) => return Err(e.msg),
+        }
+    }
+}
+
+fn http_get_once(
+    url: &str,
+    headers: &[(&str, &str)],
+    max_bytes: usize,
+    follow: bool,
+) -> Result<HttpResult, NetErr> {
     let mut current = url.to_string();
     let mut hops = 0usize;
     loop {
@@ -347,14 +394,14 @@ pub fn http_get(
             }
             let loc = opened
                 .location
-                .ok_or_else(|| "сервер вернул перенаправление без адреса".to_string())?;
+                .ok_or_else(|| NetErr::fatal("сервер вернул перенаправление без адреса"))?;
             hops += 1;
             if hops > MAX_REDIRECTS {
-                return Err("слишком много перенаправлений".into());
+                return Err(NetErr::fatal("слишком много перенаправлений"));
             }
-            let next = resolve_redirect(&opened.parts, &loc)?;
+            let next = resolve_redirect(&opened.parts, &loc).map_err(NetErr::fatal)?;
             if !next.starts_with("https://") {
-                return Err("перенаправление на незащищённый адрес отклонено".into());
+                return Err(NetErr::fatal("перенаправление на незащищённый адрес отклонено"));
             }
             current = next;
             continue;
@@ -378,6 +425,8 @@ pub struct Downloaded {
 
 /// Download `url` to `dest` (via `.part`), following https redirects, with optional size and
 /// SHA-256 verification. The final file appears only after verification passes.
+/// Retries transient failures 3 times, then falls back to Windows' built-in `curl.exe`
+/// (helps when WinHTTP is blocked by a proxy/VPN).
 pub fn download_file(
     url: &str,
     dest: &Path,
@@ -388,8 +437,33 @@ pub fn download_file(
     if !url.starts_with("https://") {
         return Err("скачивание разрешено только по HTTPS".into());
     }
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(900 * attempt as u64));
+        }
+        match download_file_winhttp(url, dest, expected_size, expected_sha256, progress) {
+            Ok(d) => return Ok(d),
+            Err(e) if e.transient => last_err = e.msg,
+            Err(e) => return Err(e.msg),
+        }
+    }
+    match curl_download(url, dest, expected_size, expected_sha256, progress) {
+        Ok(d) => Ok(d),
+        Err(e) => Err(format!("{last_err}; резервный способ: {e}")),
+    }
+}
+
+fn download_file_winhttp(
+    url: &str,
+    dest: &Path,
+    expected_size: Option<u64>,
+    expected_sha256: Option<&str>,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<Downloaded, NetErr> {
     if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("не удалось создать папку: {e}"))?;
+        fs::create_dir_all(parent)
+            .map_err(|e| NetErr::fatal(format!("не удалось создать папку: {e}")))?;
     }
     let mut part_os = dest.as_os_str().to_os_string();
     part_os.push(".part");
@@ -402,24 +476,29 @@ pub fn download_file(
         if matches!(opened.status, 301 | 302 | 303 | 307 | 308) {
             let loc = opened
                 .location
-                .ok_or_else(|| "сервер вернул перенаправление без адреса".to_string())?;
+                .ok_or_else(|| NetErr::fatal("сервер вернул перенаправление без адреса"))?;
             hops += 1;
             if hops > MAX_REDIRECTS {
-                return Err("слишком много перенаправлений".into());
+                return Err(NetErr::fatal("слишком много перенаправлений"));
             }
-            let next = resolve_redirect(&opened.parts, &loc)?;
+            let next = resolve_redirect(&opened.parts, &loc).map_err(NetErr::fatal)?;
             if !next.starts_with("https://") {
-                return Err("перенаправление на незащищённый адрес отклонено".into());
+                return Err(NetErr::fatal("перенаправление на незащищённый адрес отклонено"));
             }
             current = next;
             continue;
         }
         if opened.status != 200 {
-            return Err(format!("сервер вернул код {} вместо файла обновления", opened.status));
+            let msg = format!("сервер вернул код {} вместо файла обновления", opened.status);
+            return Err(if opened.status >= 500 || opened.status == 429 || opened.status == 408 {
+                NetErr::transient(msg)
+            } else {
+                NetErr::fatal(msg)
+            });
         }
         let total = expected_size.filter(|s| *s > 0).or(opened.content_length);
         let mut file = fs::File::create(&part).map_err(|e| {
-            format!("не удалось создать временный файл {}: {e}", part.display())
+            NetErr::fatal(format!("не удалось создать временный файл {}: {e}", part.display()))
         })?;
         let mut hasher = Sha256::new();
         let mut written = 0u64;
@@ -438,7 +517,7 @@ pub fn download_file(
             if rc.is_err() {
                 drop(file);
                 let _ = fs::remove_file(&part);
-                return Err("соединение прервалось при скачивании".into());
+                return Err(NetErr::transient("соединение прервалось при скачивании"));
             }
             if read == 0 {
                 break;
@@ -447,7 +526,7 @@ pub fn download_file(
             if let Err(e) = std::io::Write::write_all(&mut file, chunk) {
                 drop(file);
                 let _ = fs::remove_file(&part);
-                return Err(format!("не удалось записать файл: {e}"));
+                return Err(NetErr::fatal(format!("не удалось записать файл: {e}")));
             }
             hasher.update(chunk);
             written += read as u64;
@@ -456,21 +535,23 @@ pub fn download_file(
         if let Err(e) = file.flush() {
             drop(file);
             let _ = fs::remove_file(&part);
-            return Err(format!("не удалось сохранить файл: {e}"));
+            return Err(NetErr::fatal(format!("не удалось сохранить файл: {e}")));
         }
         drop(file);
 
         if let Some(exp) = expected_size.filter(|s| *s > 0) {
             if written != exp {
                 let _ = fs::remove_file(&part);
-                return Err(format!("файл скачан не полностью ({written} из {exp} байт)"));
+                return Err(NetErr::transient(format!(
+                    "файл скачан не полностью ({written} из {exp} байт)"
+                )));
             }
         }
         let digest = hasher.finish_hex();
         if let Some(exp_hash) = expected_sha256 {
             if !digest.eq_ignore_ascii_case(exp_hash) {
                 let _ = fs::remove_file(&part);
-                return Err("контрольная сумма SHA-256 скачанного файла не совпала".into());
+                return Err(NetErr::fatal("контрольная сумма SHA-256 скачанного файла не совпала"));
             }
         }
         if dest.exists() {
@@ -478,10 +559,112 @@ pub fn download_file(
         }
         fs::rename(&part, dest).map_err(|e| {
             let _ = fs::remove_file(&part);
-            format!("не удалось сохранить загруженный файл: {e}")
+            NetErr::fatal(format!("не удалось сохранить загруженный файл: {e}"))
         })?;
         return Ok(Downloaded { path: dest.to_path_buf(), size: written, sha256: digest });
     }
+}
+
+/// Fallback downloader: runs Windows' built-in `curl.exe` and polls the growing `.part` file
+/// to report progress; verification (size + SHA-256) and atomic rename are identical.
+fn curl_download(
+    url: &str,
+    dest: &Path,
+    expected_size: Option<u64>,
+    expected_sha256: Option<&str>,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<Downloaded, String> {
+    let curl = {
+        let sys = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+        let p = PathBuf::from(sys).join("System32").join("curl.exe");
+        if p.exists() { p } else { PathBuf::from("curl.exe") }
+    };
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("не удалось создать папку: {e}"))?;
+    }
+    let mut part_os = dest.as_os_str().to_os_string();
+    part_os.push(".part");
+    let part = PathBuf::from(part_os);
+    let _ = fs::remove_file(&part);
+
+    let mut cmd = Command::new(&curl);
+    cmd.arg("-L")
+        .arg("--fail")
+        .arg("--silent")
+        .arg("--show-error")
+        .arg("--proto").arg("=https")
+        .arg("--proto-redir").arg("=https")
+        .arg("--connect-timeout").arg("20")
+        .arg("--max-time").arg("900")
+        .arg("--retry").arg("2")
+        .arg("--retry-delay").arg("1")
+        .arg("-o").arg(&part)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("curl.exe недоступен: {e}"))?;
+    let total = expected_size.filter(|s| *s > 0);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                let sz = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+                progress(sz, total);
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = fs::remove_file(&part);
+                return Err(format!("сбой ожидания curl: {e}"));
+            }
+        }
+    }
+    let out = child.wait_with_output().map_err(|e| format!("сбой curl: {e}"))?;
+    if !out.status.success() {
+        let _ = fs::remove_file(&part);
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if msg.is_empty() {
+            format!("curl завершился с кодом {:?}", out.status.code())
+        } else {
+            msg
+        });
+    }
+    let size = fs::metadata(&part).map(|m| m.len()).map_err(|e| format!("файл не скачан: {e}"))?;
+    if let Some(exp) = expected_size.filter(|s| *s > 0) {
+        if size != exp {
+            let _ = fs::remove_file(&part);
+            return Err(format!("файл скачан не полностью ({size} из {exp} байт)"));
+        }
+    }
+    let data = fs::read(&part).map_err(|e| {
+        let _ = fs::remove_file(&part);
+        format!("не удалось прочитать скачанный файл: {e}")
+    })?;
+    let mut hasher = Sha256::new();
+    hasher.update(&data);
+    let digest = hasher.finish_hex();
+    if let Some(exp_hash) = expected_sha256 {
+        if !digest.eq_ignore_ascii_case(exp_hash) {
+            let _ = fs::remove_file(&part);
+            return Err("контрольная сумма SHA-256 скачанного файла не совпала".into());
+        }
+    }
+    progress(size, Some(size.max(1)));
+    if dest.exists() {
+        let _ = fs::remove_file(dest);
+    }
+    fs::rename(&part, dest).map_err(|e| {
+        let _ = fs::remove_file(&part);
+        format!("не удалось сохранить загруженный файл: {e}")
+    })?;
+    Ok(Downloaded { path: dest.to_path_buf(), size, sha256: digest })
 }
 
 // ---------------------------------------------------------------------------
@@ -701,5 +884,23 @@ mod tests {
         assert!(r.is_err());
         assert!(!dest.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "needs network"]
+    fn live_curl_fallback_downloads_small_file() {
+        let dir = std::env::temp_dir().join(format!("snippingt_curl_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("checksum.txt");
+        let url = "https://github.com/bxtrxyxl/SnippingT/releases/download/v0.5.0/SnippingT-Setup.exe.sha256";
+        let mut calls = 0u32;
+        let mut progress = |_: u64, _: Option<u64>| calls += 1;
+        let res = curl_download(url, &dest, None, None, &mut progress);
+        let _ = fs::remove_dir_all(&dir);
+        let d = res.expect("curl fallback download");
+        assert!(d.size > 32, "size={}", d.size);
+        assert_eq!(d.sha256.len(), 64);
+        assert!(calls > 0);
     }
 }

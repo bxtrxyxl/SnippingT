@@ -499,6 +499,7 @@ export component AppWindow inherits Window {
     in property <bool> update-available: false;
     in property <string> update-version: "";
     in property <bool> update-busy: false;
+    in property <float> update-progress-percent: -1;
     in property <string> update-progress: "";
     in property <string> update-error: "";
 
@@ -1826,8 +1827,14 @@ export component AppWindow inherits Window {
             }
             if root.update-available: Rectangle {
                 x: 200 * root.su; y: 586 * root.su; width: 316 * root.su; height: 34 * root.su; border-radius: 8 * root.su;
+                clip: true;
                 background: root.update-busy ? #ffffff14 : (upd-touch.has-hover ? #0a84ff : #007aff);
-                opacity: root.update-busy ? 0.75 : 1;
+                if root.update-busy && root.update-progress-percent > 0: Rectangle {
+                    x: 0; y: 0;
+                    width: parent.width * min(root.update-progress-percent, 100) / 100;
+                    height: parent.height;
+                    background: #007aff;
+                }
                 Text {
                     x: 6 * root.su; y: 0; width: parent.width - 12 * root.su; height: parent.height;
                     text: root.update-busy
