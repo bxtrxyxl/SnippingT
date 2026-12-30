@@ -495,6 +495,7 @@ export component AppWindow inherits Window {
     in property <string> ui-scale-label: "150%";
 
     // In-app updates (GitHub Releases)
+    in property <string> app-version: "";
     in property <bool> update-available: false;
     in property <string> update-version: "";
     in property <bool> update-busy: false;
@@ -1250,7 +1251,7 @@ export component AppWindow inherits Window {
                 icon-image: root.icon-settings;
                 active: root.settings-open;
                 badge: root.update-available;
-                tooltip: "Настройки";
+                tooltip: root.update-available ? "Настройки — доступно обновление" : "Настройки";
                 show-tooltip: root.popup == 0 && !root.settings-open;
                 tooltip-above: root.tooltip-above;
                 clicked => { root.open-settings(); }
@@ -1697,6 +1698,12 @@ export component AppWindow inherits Window {
             content-height: 670 * root.su;
 
             Text { x: 22 * root.su; y: 14 * root.su; height: 30 * root.su; text: "Настройки Snipping.T"; color: #ffffff; font-size: 20 * root.su; font-weight: 700; vertical-alignment: center; }
+            Text {
+                x: 350 * root.su; y: 14 * root.su; width: 226 * root.su; height: 30 * root.su;
+                text: root.app-version != "" ? "Версия " + root.app-version : "";
+                color: #ffffff66; font-size: 12 * root.su;
+                horizontal-alignment: right; vertical-alignment: center;
+            }
             Rectangle {
                 x: 586 * root.su; y: 14 * root.su; width: 32 * root.su; height: 32 * root.su; border-radius: 8 * root.su;
                 background: close-touch.has-hover ? #ffffff2e : transparent;

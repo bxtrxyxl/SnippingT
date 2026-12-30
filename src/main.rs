@@ -2864,6 +2864,7 @@ fn main() -> Result<(), slint::PlatformError> {
         sync_shapes(&ui, &st);
         sync_blurs(&ui, &st);
     }
+    ui.set_app_version(format!("v{}", env!("CARGO_PKG_VERSION")).into());
     ui.set_state(0);
     let _ = ui.window().hide();
 
